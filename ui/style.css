@@ -151,17 +151,14 @@ html, body {
   contain: strict;
   z-index: 0;
   opacity: 0.46;
-  will-change: transform;
   transition: opacity 0.25s ease;
 }
 .cloud-back {
   background: radial-gradient(ellipse at 25% 25%, rgba(255, 255, 255, 0.76), transparent 52%),
               radial-gradient(ellipse at 78% 70%, rgba(185, 212, 240, 0.38), transparent 55%);
-  animation: mistDriftA 28s ease-in-out infinite;
 }
 .cloud-mid {
   background: radial-gradient(ellipse at 65% 20%, rgba(255, 255, 255, 0.58), transparent 48%);
-  animation: mistDriftB 21s ease-in-out infinite;
 }
 .cloud-fore {
   background: radial-gradient(ellipse at 40% 85%, rgba(126, 200, 239, 0.18), transparent 50%);

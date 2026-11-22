@@ -25,7 +25,7 @@ static const sonore::PluginDescriptor kDesc = {
     sonore::EditorKind::Auto,
     {960, 620, 1920, 1200, true},
     true,
-    16,
+    64,
 };
 
 #define SONORE_UI_WIDTH 1280

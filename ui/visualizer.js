@@ -6,6 +6,23 @@
     let dragNode = -1; // t60: 0=sub, 1=lmid, 2=hmid, 3=air, 4=decay | stage: 0=sourceXY
     let beforeSnap = null;
     let rafId = null;
+    let cachedW = canvas.clientWidth || 360;
+    let cachedH = canvas.clientHeight || 195;
+    let bgCacheCanvas = null;
+    let bgCacheKey = '';
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+            cachedW = entry.contentRect.width;
+            cachedH = entry.contentRect.height;
+            paint();
+          }
+        }
+      });
+      ro.observe(canvas);
+    }
 
     function isHiddenOrEco() {
       const st = getUiState ? getUiState() : {};
@@ -82,9 +99,8 @@
 
     function paint() {
       const dpr = Math.min(2, Math.max(1, root.devicePixelRatio || 1));
-      const rect = canvas.getBoundingClientRect();
-      const w = Math.max(220, rect.width || 360);
-      const h = Math.max(140, rect.height || 195);
+      const w = Math.max(220, cachedW || canvas.clientWidth || 360);
+      const h = Math.max(140, cachedH || canvas.clientHeight || 195);
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
@@ -98,17 +114,35 @@
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // Phosphor OLED Background
-      const bg = ctx.createLinearGradient(0, 0, 0, h);
-      bg.addColorStop(0, st.ecoMode ? '#06110e' : '#070b11');
-      bg.addColorStop(1, st.ecoMode ? '#091813' : '#0c121b');
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
-
-      if (st.ecoMode) {
-        ctx.fillStyle = 'rgba(108, 226, 178, 0.88)';
-        ctx.font = '700 8.5px monospace';
-        ctx.fillText('ECO LOW-POWER MODE', w - 118, 13);
+      // Cached static Phosphor OLED Background per (w, h, dpr, ecoMode)
+      const cacheKey = `${w}x${h}x${dpr}x${st.ecoMode ? 1 : 0}`;
+      if (typeof document !== 'undefined' && bgCacheKey !== cacheKey) {
+        if (!bgCacheCanvas) bgCacheCanvas = document.createElement('canvas');
+        bgCacheCanvas.width = Math.round(w * dpr);
+        bgCacheCanvas.height = Math.round(h * dpr);
+        const bctx = bgCacheCanvas.getContext('2d');
+        if (bctx) {
+          bctx.save();
+          bctx.scale(dpr, dpr);
+          const bg = bctx.createLinearGradient(0, 0, 0, h);
+          bg.addColorStop(0, st.ecoMode ? '#06110e' : '#070b11');
+          bg.addColorStop(1, st.ecoMode ? '#091813' : '#0c121b');
+          bctx.fillStyle = bg;
+          bctx.fillRect(0, 0, w, h);
+          if (st.ecoMode) {
+            bctx.fillStyle = 'rgba(108, 226, 178, 0.88)';
+            bctx.font = '700 8.5px monospace';
+            bctx.fillText('ECO LOW-POWER MODE', w - 118, 13);
+          }
+          bctx.restore();
+          bgCacheKey = cacheKey;
+        }
+      }
+      if (bgCacheCanvas && bgCacheKey === cacheKey) {
+        ctx.drawImage(bgCacheCanvas, 0, 0, w, h);
+      } else {
+        ctx.fillStyle = st.ecoMode ? '#07140f' : '#090e15';
+        ctx.fillRect(0, 0, w, h);
       }
 
       if (viewMode === 't60') {
@@ -355,12 +389,17 @@
 
     function startLiveLoop() {
       if (rafId) return;
-      const tick = () => {
+      let lastDrawMs = 0;
+      const tick = (nowMs) => {
         rafId = null;
         if (isHiddenOrEco()) return;
         const st = getUiState ? getUiState() : {};
-        if (!st.liveFft && !(root.sonore && root.sonore.demo && root.sonore.demo.isPlaying())) return;
-        paint();
+        const demoPlaying = !!(root.sonore && root.sonore.demo && root.sonore.demo.isPlaying());
+        if (!st.liveFft && !demoPlaying) return;
+        if (!lastDrawMs || (nowMs - lastDrawMs) >= 50) { // <= 20 FPS overlay cadence
+          lastDrawMs = nowMs;
+          paint();
+        }
         rafId = root.requestAnimationFrame(tick);
       };
       rafId = root.requestAnimationFrame(tick);
@@ -371,15 +410,34 @@
 
   function createStereoMeter(canvas) {
     let peakVal = 0, vuVal = 0, grVal = 0;
+    let drawnPeak = -1, drawnVu = -1, drawnGr = -1;
+    let cachedW = canvas.clientWidth || 48;
+    let cachedH = canvas.clientHeight || 150;
+    let cachedGrad = null;
+    let cachedGradH = -1;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+            cachedW = entry.contentRect.width;
+            cachedH = entry.contentRect.height;
+            drawnPeak = -1;
+            paint();
+          }
+        }
+      });
+      ro.observe(canvas);
+    }
 
     function paint() {
       const dpr = Math.min(2, Math.max(1, root.devicePixelRatio || 1));
-      const rect = canvas.getBoundingClientRect();
-      const w = Math.max(36, rect.width || 48);
-      const h = Math.max(90, rect.height || 150);
+      const w = Math.max(36, cachedW || canvas.clientWidth || 48);
+      const h = Math.max(90, cachedH || canvas.clientHeight || 150);
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
+        cachedGrad = null;
       }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
@@ -393,28 +451,36 @@
       const barH = h - 22;
       const topY = 8;
 
-      const drawBar = (x, norm, colTop, colBot) => {
+      if (!cachedGrad || cachedGradH !== barH) {
+        cachedGrad = ctx.createLinearGradient(0, topY, 0, topY + barH);
+        cachedGrad.addColorStop(0, '#6ce2b2');
+        cachedGrad.addColorStop(1, '#3a86b8');
+        cachedGradH = barH;
+      }
+
+      const drawBar = (x, norm) => {
         ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
         ctx.fillRect(x, topY, barW, barH);
         const fillH = Math.max(0, Math.min(1, norm)) * barH;
-        const g = ctx.createLinearGradient(0, topY + barH - fillH, 0, topY + barH);
-        g.addColorStop(0, colTop);
-        g.addColorStop(1, colBot);
-        ctx.fillStyle = g;
-        ctx.fillRect(x, topY + barH - fillH, barW, fillH);
+        if (fillH > 0.5) {
+          ctx.fillStyle = cachedGrad;
+          ctx.fillRect(x, topY + barH - fillH, barW, fillH);
+        }
       };
 
       const gL = Math.max(vuVal, peakVal * 0.92);
       const gR = Math.max(vuVal * 0.96, peakVal * 0.89);
       const grNorm = Math.min(1, grVal / 24);
 
-      drawBar(4, gL, '#6ce2b2', '#3a86b8');
-      drawBar(6 + barW, gR, '#6ce2b2', '#3a86b8');
+      drawBar(4, gL);
+      drawBar(6 + barW, gR);
       // GR hangs from top
       ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
       ctx.fillRect(8 + barW * 2, topY, barW, barH);
-      ctx.fillStyle = '#f2b368';
-      ctx.fillRect(8 + barW * 2, topY, barW, grNorm * barH);
+      if (grNorm > 0.002) {
+        ctx.fillStyle = '#f2b368';
+        ctx.fillRect(8 + barW * 2, topY, barW, grNorm * barH);
+      }
 
       ctx.fillStyle = 'rgba(180, 200, 224, 0.72)';
       ctx.font = '700 8px monospace';
@@ -422,10 +488,20 @@
       ctx.fillText('R', 8 + barW, h - 4);
       ctx.fillText('GR', 7 + barW * 2, h - 4);
       ctx.restore();
+      drawnPeak = peakVal;
+      drawnVu = vuVal;
+      drawnGr = grVal;
     }
 
     return {
-      update(level, vu, gr) { peakVal = level || 0; vuVal = vu || 0; grVal = gr || 0; paint(); },
+      update(level, vu, gr) {
+        const p = level || 0, v = vu || 0, g = gr || 0;
+        if (Math.abs(p - drawnPeak) < 0.0015 && Math.abs(v - drawnVu) < 0.0015 && Math.abs(g - drawnGr) < 0.02) {
+          return;
+        }
+        peakVal = p; vuVal = v; grVal = g;
+        paint();
+      },
       paint
     };
   }

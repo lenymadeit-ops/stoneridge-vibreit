@@ -88,14 +88,18 @@ set(VIBREIT_ENGINE_SOURCES
   "${_hdr_cathedral}"
 )
 
+option(VIBREIT_USE_FAUST_REF "Use legacy scalar Faust headers instead of AVX2 SIMD engines" OFF)
 if(NOT VIBREIT_BUILD_WASM AND NOT EMSCRIPTEN)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64")
     if(MSVC)
-      set_source_files_properties(src/dsp/engines/SteelPlateEngine.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      add_compile_options(/arch:AVX2 /fp:fast)
     else()
-      set_source_files_properties(src/dsp/engines/SteelPlateEngine.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+      add_compile_options(-mavx2 -mfma -ffast-math)
     endif()
   endif()
+endif()
+if(VIBREIT_USE_FAUST_REF)
+  add_compile_definitions(VIBREIT_USE_FAUST_REF=1)
 endif()
 
 if(VIBREIT_BUILD_WASM OR EMSCRIPTEN)

@@ -169,6 +169,61 @@
   }
 
   let dragTooltipEl = null;
+  const knobCapCache = new Map();
+  function getKnobCapSprite(size, dpr, useLightInkTrack) {
+    const key = `${size}_${dpr}_${useLightInkTrack ? 1 : 0}`;
+    if (knobCapCache.has(key)) return knobCapCache.get(key);
+    const c = document.createElement('canvas');
+    const px = Math.round(size * dpr);
+    c.width = px;
+    c.height = px;
+    const gctx = c.getContext('2d');
+    if (gctx) {
+      gctx.scale(dpr, dpr);
+      const cx = size * 0.5;
+      const cy = size * 0.5;
+      const knobR = size * 0.305;
+      const trackR = size * 0.405;
+      const startAng = Math.PI * 0.75;
+      const sweepTotal = Math.PI * 1.5;
+
+      // Static ambient skirt
+      const skirtG = gctx.createRadialGradient(cx, cy, knobR * 0.35, cx, cy, knobR * 1.45);
+      if (useLightInkTrack) {
+        skirtG.addColorStop(0, 'rgba(126, 200, 239, 0.16)');
+        skirtG.addColorStop(1, 'rgba(126, 200, 239, 0)');
+      } else {
+        skirtG.addColorStop(0, 'rgba(10, 13, 20, 0.24)');
+        skirtG.addColorStop(0.55, 'rgba(24, 30, 42, 0.10)');
+        skirtG.addColorStop(1, 'rgba(10, 14, 22, 0)');
+      }
+      gctx.fillStyle = skirtG;
+      gctx.beginPath();
+      gctx.arc(cx, cy, knobR * 1.45, 0, Math.PI * 2);
+      gctx.fill();
+
+      // Track background
+      gctx.lineCap = 'round';
+      gctx.lineWidth = size >= 46 ? 2.6 : 2.1;
+      gctx.strokeStyle = useLightInkTrack ? 'rgba(255, 255, 255, 0.14)' : 'rgba(110, 125, 148, 0.28)';
+      gctx.beginPath();
+      gctx.arc(cx, cy, trackR, startAng, startAng + sweepTotal);
+      gctx.stroke();
+
+      // Tactile Obsidian Cap
+      const capGrad = gctx.createRadialGradient(cx - knobR * 0.28, cy - knobR * 0.32, knobR * 0.08, cx, cy, knobR);
+      capGrad.addColorStop(0, '#2a3240');
+      capGrad.addColorStop(0.55, '#11151d');
+      capGrad.addColorStop(1, '#06080b');
+      gctx.fillStyle = capGrad;
+      gctx.beginPath();
+      gctx.arc(cx, cy, knobR, 0, Math.PI * 2);
+      gctx.fill();
+    }
+    knobCapCache.set(key, c);
+    return c;
+  }
+
   function showDragTooltip(x, y, label, valText) {
     if (typeof document === 'undefined' || !document.body) return;
     if (!dragTooltipEl) {
@@ -314,39 +369,29 @@
       const sweepTotal = Math.PI * 1.5;
       const n = store.norm(paramIdx);
       const angle = startAng + n * sweepTotal;
-      const swirlBoost = isDragging ? 2.1 : (isHovered ? 1.45 : 1.0);
 
-      // Subtle living nebula ring around obsidian skirt
-      const smokeAlpha = useLightInkTrack ? 0.38 : 0.22;
-      for (let k = 0; k < 3; k++) {
-        const theta = seed + timeSec * (0.55 + k * 0.31) * swirlBoost + k * 2.094;
-        const rad = (knobR * 0.22) * 0.8;
-        const sx = cx + Math.cos(theta) * rad;
-        const sy = cy + Math.sin(theta * 1.17) * rad;
-        const plumeR = knobR * 1.4;
-        const g = ctx.createRadialGradient(sx, sy, knobR * 0.35, sx, sy, plumeR);
-        if (useLightInkTrack) {
-          g.addColorStop(0, `rgba(126, 200, 239, ${0.14 * swirlBoost})`);
-          g.addColorStop(1, 'rgba(126, 200, 239, 0)');
-        } else {
-          g.addColorStop(0, `rgba(10, 13, 20, ${smokeAlpha * (isDragging ? 1.35 : 1.0)})`);
-          g.addColorStop(0.55, `rgba(24, 30, 42, ${smokeAlpha * 0.45})`);
-          g.addColorStop(1, 'rgba(10, 14, 22, 0)');
-        }
+      // Blit cached static skirt + track + obsidian cap sprite
+      const sprite = getKnobCapSprite(size, dpr, useLightInkTrack);
+      ctx.drawImage(sprite, 0, 0, size, size);
+
+      if (isHovered || isDragging) {
+        const swirlBoost = isDragging ? 2.1 : 1.45;
+        const theta = seed + timeSec * 0.75 * swirlBoost;
+        const sx = cx + Math.cos(theta) * (knobR * 0.18);
+        const sy = cy + Math.sin(theta * 1.17) * (knobR * 0.18);
+        const plumeR = knobR * 1.38;
+        const g = ctx.createRadialGradient(sx, sy, knobR * 0.4, sx, sy, plumeR);
+        g.addColorStop(0, useLightInkTrack ? 'rgba(126, 200, 239, 0.20)' : 'rgba(10, 14, 22, 0.22)');
+        g.addColorStop(1, 'rgba(10, 14, 22, 0)');
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(sx, sy, plumeR, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Track & Value Arc
+      // Active Value Arc
       ctx.lineCap = 'round';
       ctx.lineWidth = size >= 46 ? 2.6 : 2.1;
-      ctx.strokeStyle = useLightInkTrack ? 'rgba(255, 255, 255, 0.14)' : 'rgba(110, 125, 148, 0.28)';
-      ctx.beginPath();
-      ctx.arc(cx, cy, trackR, startAng, startAng + sweepTotal);
-      ctx.stroke();
-
       ctx.strokeStyle = useLightInkTrack ? accent : '#0a0d13';
       ctx.beginPath();
       if (isBipolar) {
@@ -357,16 +402,6 @@
         ctx.arc(cx, cy, trackR, startAng, angle);
       }
       ctx.stroke();
-
-      // Tactile Obsidian Cap
-      const capGrad = ctx.createRadialGradient(cx - knobR * 0.28, cy - knobR * 0.32, knobR * 0.08, cx, cy, knobR);
-      capGrad.addColorStop(0, '#2a3240');
-      capGrad.addColorStop(0.55, '#11151d');
-      capGrad.addColorStop(1, '#06080b');
-      ctx.fillStyle = capGrad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, knobR, 0, Math.PI * 2);
-      ctx.fill();
 
       ctx.strokeStyle = isDragging || isHovered ? 'rgba(255, 255, 255, 0.45)' : 'rgba(255, 255, 255, 0.16)';
       ctx.lineWidth = 1;

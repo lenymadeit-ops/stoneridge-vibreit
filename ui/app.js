@@ -19,7 +19,7 @@
     let prePresetSnap = new Float32Array(defaultInitSnap);
     let activeTab = 'space';
     let oledViewMode = 't60';
-    let liveFftEnabled = true;
+    let liveFftEnabled = false;
     let abSlot = 'A';
     let snapA = store.snapshot();
     let snapB = store.snapshot();
@@ -353,11 +353,26 @@
     );
     const meter = vis.createStereoMeter(document.getElementById('masterMeterCanvas'));
 
+    let uiSyncScheduled = false;
+    let ecoNeedsSync = false;
+    function scheduleUiSync() {
+      if (uiSyncScheduled) return;
+      uiSyncScheduled = true;
+      root.requestAnimationFrame(() => {
+        uiSyncScheduled = false;
+        if (ecoNeedsSync) {
+          ecoNeedsSync = false;
+          updateEcoVisualState(false);
+        }
+        blueprint.paint();
+        updateTelemetryDisplay();
+        refreshHeaderButtons();
+      });
+    }
+
     store.subscribeAny((idx) => {
-      if (idx === 31) updateEcoVisualState(false);
-      blueprint.paint();
-      updateTelemetryDisplay();
-      refreshHeaderButtons();
+      if (idx === 31) ecoNeedsSync = true;
+      scheduleUiSync();
     });
 
     function updateTelemetryDisplay() {
@@ -375,7 +390,14 @@
     }
 
     if (typeof bridge.onLevel === 'function') {
-      bridge.onLevel(() => meter.update(bridge.level, bridge.vu, bridge.gr));
+      let lastMeterMs = 0;
+      bridge.onLevel(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        if (now - lastMeterMs < 42) return; // <= 24 FPS UI meter cadence
+        lastMeterMs = now;
+        meter.update(bridge.level, bridge.vu, bridge.gr);
+      });
     }
 
     // Preset Browser Modal (Click active preset again to deselect!)

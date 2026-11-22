@@ -160,6 +160,9 @@ public:
         activeCoupledSpace_ = -1;
         fadePos_ = fadeTotalSamples_;
         snapSmoothers_ = true;
+        silentSamples_ = 0;
+        sleeping_ = false;
+        lastTelemetryDecay_ = -1.0f;
     }
 
     void waitForErWorker() { erDispatcher_.waitForIdle(); }
@@ -175,6 +178,41 @@ public:
         const size_t numChannels = io.getNumChannels();
         const size_t totalSamples = io.getNumSamples();
         if (numChannels == 0 || totalSamples == 0 || !p) return;
+
+        // ── Fast Silence / Idle Sleep Gate (Zero-allocation, wakes instantly on any sample > -120 dBFS) ──
+        const int padQuick = std::clamp(static_cast<int>(std::lround(p[62])), 0, 4);
+        const bool freezeQuick = (p[20] >= 0.5f || padQuick == 4);
+        const int targetSpaceQuick = std::clamp(static_cast<int>(std::lround(p[0])), 0, 4);
+        const bool corticalScQuick = (p[35] >= 0.5f) && sidechain.getNumChannels() > 0 && sidechain.getNumSamples() >= totalSamples;
+
+        float inBlockPeak = 0.0f;
+        for (size_t ch = 0; ch < (std::min)(numChannels, size_t(2)); ++ch) {
+            const float* src = io.getChannelPointer(ch);
+            for (size_t i = 0; i < totalSamples; ++i) {
+                const float v = std::fabs(src[i]);
+                if (v > inBlockPeak) inBlockPeak = v;
+            }
+        }
+        if (corticalScQuick && inBlockPeak <= 1e-6f) {
+            const float* s0 = sidechain.getChannelPointer(0);
+            for (size_t i = 0; i < totalSamples; ++i) {
+                const float v = std::fabs(s0[i]);
+                if (v > inBlockPeak) inBlockPeak = v;
+            }
+        }
+
+        if (sleeping_) {
+            if (inBlockPeak > 1e-6f || freezeQuick || targetSpaceQuick != activeSpace_) {
+                sleeping_ = false;
+                silentSamples_ = 0;
+            } else {
+                for (size_t ch = 0; ch < numChannels; ++ch) {
+                    std::fill(io.getChannelPointer(ch), io.getChannelPointer(ch) + totalSamples, 0.0f);
+                }
+                telemetry_.grDb.store(0.0f, std::memory_order_relaxed);
+                return;
+            }
+        }
 
         // ── Macros (neutral at 50% -> zero offset so presets stay exact) ──
         const float mSpace = (std::clamp(p[58], 0.0f, 100.0f) - 50.0f) * 0.02f;
@@ -311,7 +349,7 @@ public:
         ep.dampSub = std::clamp(p[8], 0.3f, 2.0f);
         ep.dampLmid = std::clamp(p[9], 0.4f, 1.8f);
         ep.dampHmid = std::clamp(p[10], 0.3f, 1.5f);
-        ep.dampAir = airHzVal * Iso9613Atmosphere::airCutoffScale(tempC, humPct);
+        ep.dampAir = airHzVal * atmos_.airScale();
         ep.modDepth = modDepthVal;
         ep.modRate = std::clamp(p[13], 0.05f, 4.0f);
         ep.character = charVal;
@@ -362,7 +400,14 @@ public:
 
         float maxGrThisCall = 0.0f;
         float limMinLinear = 1.0f;
+        float wetBlockPeak = 0.0f;
         size_t done = 0;
+
+        if (pinnaNorm > 0.005f) {
+            envelopment_.updatePinna(pinnaNorm);
+        }
+
+        const float invBlockTau = 1.0f / (0.020f * static_cast<float>(sampleRate_));
 
         while (done < totalSamples) {
             const int n = static_cast<int>((std::min)(totalSamples - done, static_cast<size_t>(maxBlockSize_)));
@@ -399,30 +444,57 @@ public:
             }
 
             // 2. Input Send Gain + HPF + Smooth Fractional Pre-Delay -> condL_, condR_
-            for (int i = 0; i < n; ++i) {
-                inGainSm_ += smoothAlpha_ * (inGainTarget - inGainSm_);
-                preDelaySampsSm_ += smoothAlpha_ * (preDelayTargetSamps - preDelaySampsSm_);
-
-                // Sympathetic detector runs on raw dry audio when active
-                if (sympAmount > 0.005f) {
-                    symp_.pushDetectorSample(0.5f * (dryL_[i] + dryR_[i]), sympMode, sympKey, sympScale);
-                }
-
-                const float fL = inHpf_[0].tick(dryL_[i] * inGainSm_);
-                const float fR = inHpf_[1].tick(dryR_[i] * inGainSm_);
-
-                preDelayBufL_[preDelayWritePos_] = fL;
-                preDelayBufR_[preDelayWritePos_] = fR;
-
+            const bool preSettled = (std::fabs(inGainTarget - inGainSm_) < 1e-6f &&
+                                     std::fabs(preDelayTargetSamps - preDelaySampsSm_) < 1e-4f);
+            if (sympAmount > 0.005f) {
+                symp_.pushDetectorBlock(n, dryL_.data(), dryR_.data(), sympMode, sympKey, sympScale);
+            }
+            if (preSettled) {
+                inGainSm_ = inGainTarget;
+                preDelaySampsSm_ = preDelayTargetSamps;
                 const float readOffset = std::clamp(preDelaySampsSm_, 0.0f, static_cast<float>(preDelayMask_ - 4));
                 const int dInt = static_cast<int>(readOffset);
                 const float frac = readOffset - static_cast<float>(dInt);
-                const size_t idx0 = (preDelayWritePos_ - static_cast<size_t>(dInt)) & preDelayMask_;
-                const size_t idx1 = (idx0 - 1) & preDelayMask_;
+                const float oneMinusFrac = 1.0f - frac;
+                const float gIn = inGainSm_;
+                const size_t mask = preDelayMask_;
+                size_t wp = preDelayWritePos_;
+                float* pdL = preDelayBufL_.data();
+                float* pdR = preDelayBufR_.data();
 
-                condL_[i] = preDelayBufL_[idx0] * (1.0f - frac) + preDelayBufL_[idx1] * frac;
-                condR_[i] = preDelayBufR_[idx0] * (1.0f - frac) + preDelayBufR_[idx1] * frac;
-                preDelayWritePos_ = (preDelayWritePos_ + 1) & preDelayMask_;
+                for (int i = 0; i < n; ++i) {
+                    const float fL = inHpf_[0].tick(dryL_[i] * gIn);
+                    const float fR = inHpf_[1].tick(dryR_[i] * gIn);
+                    pdL[wp] = fL;
+                    pdR[wp] = fR;
+                    const size_t idx0 = (wp - static_cast<size_t>(dInt)) & mask;
+                    const size_t idx1 = (idx0 - 1) & mask;
+                    condL_[i] = pdL[idx0] * oneMinusFrac + pdL[idx1] * frac;
+                    condR_[i] = pdR[idx0] * oneMinusFrac + pdR[idx1] * frac;
+                    wp = (wp + 1) & mask;
+                }
+                preDelayWritePos_ = wp;
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    inGainSm_ += smoothAlpha_ * (inGainTarget - inGainSm_);
+                    preDelaySampsSm_ += smoothAlpha_ * (preDelayTargetSamps - preDelaySampsSm_);
+
+                    const float fL = inHpf_[0].tick(dryL_[i] * inGainSm_);
+                    const float fR = inHpf_[1].tick(dryR_[i] * inGainSm_);
+
+                    preDelayBufL_[preDelayWritePos_] = fL;
+                    preDelayBufR_[preDelayWritePos_] = fR;
+
+                    const float readOffset = std::clamp(preDelaySampsSm_, 0.0f, static_cast<float>(preDelayMask_ - 4));
+                    const int dInt = static_cast<int>(readOffset);
+                    const float frac = readOffset - static_cast<float>(dInt);
+                    const size_t idx0 = (preDelayWritePos_ - static_cast<size_t>(dInt)) & preDelayMask_;
+                    const size_t idx1 = (idx0 - 1) & preDelayMask_;
+
+                    condL_[i] = preDelayBufL_[idx0] * (1.0f - frac) + preDelayBufL_[idx1] * frac;
+                    condR_[i] = preDelayBufR_[idx0] * (1.0f - frac) + preDelayBufR_[idx1] * frac;
+                    preDelayWritePos_ = (preDelayWritePos_ + 1) & preDelayMask_;
+                }
             }
 
             // 3. Send De-Esser + Transient/Sustain Split (F#6)
@@ -432,7 +504,8 @@ public:
                                    deEssNorm, transErNorm, transLateNorm);
 
             // 4. True-Stereo 3D ER
-            const float blockAlpha = 1.0f - std::exp(-static_cast<float>(n) / (0.020f * static_cast<float>(sampleRate_)));
+            const float ux = static_cast<float>(n) * invBlockTau;
+            const float blockAlpha = (ux < 0.25f) ? (ux / (1.0f + 0.5f * ux)) : (1.0f - std::exp(-ux));
             erGainSm_ += blockAlpha * (erTarget - erGainSm_);
             freezeGateSm_ += blockAlpha * (freezeGateTarget - freezeGateSm_);
             const float effErGain = erGainSm_ * freezeGateSm_;
@@ -473,8 +546,8 @@ public:
                 } else { // Cascade: Main feeds secondary space through doorway aperture
                     const float feedG = 0.55f * coupledAperture;
                     for (int i = 0; i < n; ++i) {
-                        coupledInL_[i] = std::tanh(lateOutL_[i] * feedG);
-                        coupledInR_[i] = std::tanh(lateOutR_[i] * feedG);
+                        coupledInL_[i] = stoneridge::fastTanh(lateOutL_[i] * feedG);
+                        coupledInR_[i] = stoneridge::fastTanh(lateOutR_[i] * feedG);
                     }
                     coupledEngines_[activeCoupledSpace_]->process(
                         n, coupledInL_.data(), coupledInR_.data(), coupledOutL_.data(), coupledOutR_.data());
@@ -487,150 +560,259 @@ public:
             }
 
             // 7. Combine ER (ASW Width) + Late (LEV + Pinna + ISO 9613 + Sympathetic + Shimmer + Tone/Analog)
-            for (int i = 0; i < n; ++i) {
-                distSm_ += smoothAlpha_ * (distTarget - distSm_);
-                analogSm_ += smoothAlpha_ * (analogTarget - analogSm_);
-                widthSm_ += smoothAlpha_ * (widthTarget - widthSm_);
+            const bool postSettled = (std::fabs(distTarget - distSm_) < 1e-5f &&
+                                      std::fabs(analogTarget - analogSm_) < 1e-5f &&
+                                      std::fabs(widthTarget - widthSm_) < 1e-5f);
+            const bool needAsw = (std::fabs(aswWidthScale - 1.0f) > 0.002f);
+            const bool needLevOrPinna = (levNorm > 0.005f || pinnaNorm > 0.005f);
+            const bool needSymp = (sympAmount > 0.005f);
+            const bool needShimmer = (!ecoMode && shimmerNorm > 0.005f);
+            const bool needSubWet = (subAnchorMode == 2 || subAnchorMode == 3);
+            const bool needSolo = (bandSolo > 0);
 
-                float eL = erOutL_[i];
-                float eR = erOutR_[i];
-                envelopment_.processEarlySample(eL, eR, aswWidthScale);
+            if (postSettled) {
+                distSm_ = distTarget;
+                analogSm_ = analogTarget;
+                widthSm_ = widthTarget;
+            }
+            const bool needAnalog = (analogSm_ > 0.001f || analogTarget > 0.001f);
+            const bool needWidth = (std::fabs(widthSm_ - 1.0f) > 0.002f || std::fabs(widthTarget - 1.0f) > 0.002f);
 
-                float lL = lateOutL_[i];
-                float lR = lateOutR_[i];
-                envelopment_.processLateSample(lL, lR, levNorm, pinnaNorm);
-
-                if (sympAmount > 0.005f) {
-                    symp_.processSample(lL, lR, sympAmount);
+            if (needAsw) {
+                for (int i = 0; i < n; ++i) {
+                    envelopment_.processEarlySample(erOutL_[i], erOutR_[i], aswWidthScale);
                 }
-                if (!ecoMode && shimmerNorm > 0.005f) {
-                    shimmer_.processSample(lL, lR, shimmerNorm);
-                }
+            }
+            if (needLevOrPinna) {
+                envelopment_.processLateBlock(n, lateOutL_.data(), lateOutR_.data(), levNorm, pinnaNorm);
+            }
+            if (needSymp) {
+                symp_.processBlock(n, lateOutL_.data(), lateOutR_.data(), sympAmount);
+            }
+            if (needShimmer) {
+                shimmer_.processBlock(n, lateOutL_.data(), lateOutR_.data(), shimmerNorm);
+            }
 
+            if (postSettled && !atmosActive && !needAnalog && !needWidth && !needSubWet && !needSolo) {
+                // Fast combined ER + Late + OutLPF pass
                 const float erDistGain = 1.15f - 0.40f * distSm_;
                 const float lateDistGain = 0.80f + 0.42f * distSm_;
-                float wL = eL * erDistGain + lL * lateDistGain;
-                float wR = eR * erDistGain + lR * lateDistGain;
-
-                if (atmosActive) {
-                    atmos_.processStereo(wL, wR);
+                const float* eL = erOutL_.data();
+                const float* eR = erOutR_.data();
+                const float* lL = lateOutL_.data();
+                const float* lR = lateOutR_.data();
+                float* wL = wetBufL_.data();
+                float* wR = wetBufR_.data();
+                for (int i = 0; i < n; ++i) {
+                    const float yL = outLpf_[0].tick(eL[i] * erDistGain + lL[i] * lateDistGain);
+                    const float yR = outLpf_[1].tick(eR[i] * erDistGain + lR[i] * lateDistGain);
+                    wL[i] = yL;
+                    wR[i] = yR;
+                    const float mag = (std::max)(std::fabs(yL), std::fabs(yR));
+                    if (mag > wetBlockPeak) wetBlockPeak = mag;
                 }
-
-                if (analogSm_ > 0.001f) {
-                    const float drv = 1.0f + 1.8f * analogSm_;
-                    const float invDrv = 1.0f / drv;
-                    auto satWarm = [&](float x, int ch) -> float {
-                        const float t = std::clamp((x + 0.03f * analogSm_ * x * x) * drv, -3.0f, 3.0f);
-                        const float t2 = t * t;
-                        const float th = t * (27.0f + t2) / (27.0f + 9.0f * t2);
-                        const float y = th * invDrv;
-                        const float dc = y - dcPrevIn_[ch] + dcCoeff_ * dcPrevOut_[ch];
-                        dcPrevIn_[ch] = y;
-                        dcPrevOut_[ch] = dc;
-                        return x + analogSm_ * (dc - x);
-                    };
-                    wL = satWarm(wL, 0);
-                    wR = satWarm(wR, 1);
-                }
-
-                wL = outLpf_[0].tick(wL);
-                wR = outLpf_[1].tick(wR);
-
-                // Master Wet Width (M/S)
-                const float mid = 0.5f * (wL + wR);
-                const float side = 0.5f * (wL - wR);
-                wL = mid + widthSm_ * side;
-                wR = mid - widthSm_ * side;
-
-                // Wet Sub-Bass Anchor (Mode 2: Mono Wet Low, Mode 3: Wet Sub HPF)
-                if (subAnchorMode == 2 || subAnchorMode == 3) {
-                    float lL2 = 0.0f, hL2 = 0.0f, lR2 = 0.0f, hR2 = 0.0f;
-                    subWetLr_[0].process(wL, lL2, hL2);
-                    subWetLr_[1].process(wR, lR2, hR2);
-                    if (subAnchorMode == 2) {
-                        const float monoSub = 0.5f * (lL2 + lR2);
-                        wL = monoSub + hL2;
-                        wR = monoSub + hR2;
-                    } else {
-                        wL = hL2;
-                        wR = hR2;
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    if (!postSettled) {
+                        distSm_ += smoothAlpha_ * (distTarget - distSm_);
+                        analogSm_ += smoothAlpha_ * (analogTarget - analogSm_);
+                        widthSm_ += smoothAlpha_ * (widthTarget - widthSm_);
                     }
-                }
 
-                // Post-Reverb 3-Band Solo (bypassed when All)
-                if (bandSolo > 0) {
-                    float bL[3]{}, bR[3]{};
-                    soloSplit_[0].process(wL, bL);
-                    soloSplit_[1].process(wR, bR);
-                    const int idx = std::clamp(bandSolo - 1, 0, 2);
-                    wL = bL[idx];
-                    wR = bR[idx];
-                }
+                    const float erDistGain = 1.15f - 0.40f * distSm_;
+                    const float lateDistGain = 0.80f + 0.42f * distSm_;
+                    float wL = erOutL_[i] * erDistGain + lateOutL_[i] * lateDistGain;
+                    float wR = erOutR_[i] * erDistGain + lateOutR_[i] * lateDistGain;
 
-                wetBufL_[i] = wL;
-                wetBufR_[i] = wR;
+                    if (atmosActive) {
+                        atmos_.processStereo(wL, wR);
+                    }
+
+                    if (needAnalog && analogSm_ > 0.001f) {
+                        const float drv = 1.0f + 1.8f * analogSm_;
+                        const float invDrv = 1.0f / drv;
+                        auto satWarm = [&](float x, int ch) -> float {
+                            const float t = std::clamp((x + 0.03f * analogSm_ * x * x) * drv, -3.0f, 3.0f);
+                            const float t2 = t * t;
+                            const float th = t * (27.0f + t2) / (27.0f + 9.0f * t2);
+                            const float y = th * invDrv;
+                            const float dc = y - dcPrevIn_[ch] + dcCoeff_ * dcPrevOut_[ch];
+                            dcPrevIn_[ch] = y;
+                            dcPrevOut_[ch] = dc;
+                            return x + analogSm_ * (dc - x);
+                        };
+                        wL = satWarm(wL, 0);
+                        wR = satWarm(wR, 1);
+                    }
+
+                    wL = outLpf_[0].tick(wL);
+                    wR = outLpf_[1].tick(wR);
+
+                    if (needWidth) {
+                        const float mid = 0.5f * (wL + wR);
+                        const float side = 0.5f * (wL - wR);
+                        wL = mid + widthSm_ * side;
+                        wR = mid - widthSm_ * side;
+                    }
+
+                    if (needSubWet) {
+                        float lL2 = 0.0f, hL2 = 0.0f, lR2 = 0.0f, hR2 = 0.0f;
+                        subWetLr_[0].process(wL, lL2, hL2);
+                        subWetLr_[1].process(wR, lR2, hR2);
+                        if (subAnchorMode == 2) {
+                            const float monoSub = 0.5f * (lL2 + lR2);
+                            wL = monoSub + hL2;
+                            wR = monoSub + hR2;
+                        } else {
+                            wL = hL2;
+                            wR = hR2;
+                        }
+                    }
+
+                    if (needSolo) {
+                        float bL[3]{}, bR[3]{};
+                        soloSplit_[0].process(wL, bL);
+                        soloSplit_[1].process(wR, bR);
+                        const int idx = std::clamp(bandSolo - 1, 0, 2);
+                        wL = bL[idx];
+                        wR = bR[idx];
+                    }
+
+                    const float mag = (std::max)(std::fabs(wL), std::fabs(wR));
+                    if (mag > wetBlockPeak) wetBlockPeak = mag;
+
+                    wetBufL_[i] = wL;
+                    wetBufR_[i] = wR;
+                }
             }
 
             // 8. Tail Envelope Sculptor (Gated / Reverse / Rhythm Pump / Euclidean) (F#8)
-            tailSculpt_.processBlock(n, dryL_.data(), dryR_.data(),
-                                     wetBufL_.data(), wetBufR_.data(),
-                                     tailShape, tailRhythmAmt, transport);
+            if (tailShape > 0 && tailRhythmAmt > 0.005f) {
+                tailSculpt_.processBlock(n, dryL_.data(), dryR_.data(),
+                                         wetBufL_.data(), wetBufR_.data(),
+                                         tailShape, tailRhythmAmt, transport);
+            }
 
             // 9. Cortical 4-Band ERB Unmasker (dry or external SC) (F#1)
-            const float* keyPtrL = hasExternalSc ? scL_.data() : dryL_.data();
-            const float* keyPtrR = hasExternalSc ? scR_.data() : dryR_.data();
-            const float blkGrDb = cortical_.processBlock(
-                n, keyPtrL, keyPtrR, wetBufL_.data(), wetBufR_.data(),
-                duckPct, corticalMode, corticalVocalPct, corticalRelMs);
-            if (blkGrDb > maxGrThisCall) maxGrThisCall = blkGrDb;
+            if (duckPct > 0.2f) {
+                const float* keyPtrL = hasExternalSc ? scL_.data() : dryL_.data();
+                const float* keyPtrR = hasExternalSc ? scR_.data() : dryR_.data();
+                const float blkGrDb = cortical_.processBlock(
+                    n, keyPtrL, keyPtrR, wetBufL_.data(), wetBufR_.data(),
+                    duckPct, corticalMode, corticalVocalPct, corticalRelMs);
+                if (blkGrDb > maxGrThisCall) maxGrThisCall = blkGrDb;
+            }
 
             // 10. DRR Physical Dry Atten + Mix + Delta + Auto-Gain + Output Gain + Limiter + IACC
             const float dryDistGain = drrLink ? std::clamp(1.06f - 0.36f * distTarget, 0.55f, 1.06f) : 1.0f;
-            for (int i = 0; i < n; ++i) {
-                mixSm_ += smoothAlpha_ * (mixTarget - mixSm_);
-                outGainSm_ += smoothAlpha_ * (outGainTarget - outGainSm_);
-                if (std::abs(mixTarget - mixSm_) > 1e-5f) {
+            const bool mixSettled = (std::fabs(mixTarget - mixSm_) < 1e-5f &&
+                                     std::fabs(outGainTarget - outGainSm_) < 1e-5f);
+            float* ioCh0 = io.getChannelPointer(0) + done;
+            float* ioCh1 = (numChannels > 1) ? (io.getChannelPointer(1) + done) : nullptr;
+
+            if (mixSettled) {
+                mixSm_ = mixTarget;
+                outGainSm_ = outGainTarget;
+                if (std::fabs(mixSm_ - lastMixCos_) > 1e-5f) {
+                    lastMixCos_ = mixSm_;
                     cachedDryG_ = std::cos(0.5f * kPi * mixSm_);
                     cachedWetG_ = std::sin(0.5f * kPi * mixSm_);
                 }
+            }
 
-                const float dL = dryL_[i] * dryDistGain;
-                const float dR = dryR_[i] * dryDistGain;
-                const float wL = wetBufL_[i];
-                const float wR = wetBufR_[i];
+            if (mixSettled && !autoGainOn && !deltaOn && ioCh1 != nullptr) {
+                const float dryMul = cachedDryG_ * dryDistGain * outGainSm_;
+                const float wetMul = cachedWetG_ * outGainSm_;
+                const float* dLPtr = dryL_.data();
+                const float* dRPtr = dryR_.data();
+                const float* wLPtr = wetBufL_.data();
+                const float* wRPtr = wetBufR_.data();
 
-                // Update running IACC / stereo correlation strictly on the diffuse stereo wet field
-                corrLR_ = 0.9992f * corrLR_ + 0.0008f * (wL * wR);
-                corrLL_ = 0.9992f * corrLL_ + 0.0008f * (wL * wL);
-                corrRR_ = 0.9992f * corrRR_ + 0.0008f * (wR * wR);
-
-                float outL = deltaOn ? wL : (cachedDryG_ * dL + cachedWetG_ * wL);
-                float outR = deltaOn ? wR : (cachedDryG_ * dR + cachedWetG_ * wR);
-
-                if (autoGainOn && !deltaOn) {
-                    autoGain_.processStereo(dL, dR, outL, outR);
+                float dotLR = 0.0f, dotLL = 0.0f, dotRR = 0.0f, outPeak = 0.0f;
+                for (int i = 0; i < n; ++i) {
+                    const float wL = wLPtr[i], wR = wRPtr[i];
+                    dotLR += wL * wR;
+                    dotLL += wL * wL;
+                    dotRR += wR * wR;
+                    const float oL = dryMul * dLPtr[i] + wetMul * wL;
+                    const float oR = dryMul * dRPtr[i] + wetMul * wR;
+                    ioCh0[i] = oL;
+                    ioCh1[i] = oR;
+                    const float pL = std::fabs(oL), pR = std::fabs(oR);
+                    if (pL > outPeak) outPeak = pL;
+                    if (pR > outPeak) outPeak = pR;
                 }
+                const float decayN = std::exp(-0.0008f * static_cast<float>(n));
+                const float normW = 0.0008f;
+                corrLR_ = decayN * corrLR_ + normW * dotLR;
+                corrLL_ = decayN * corrLL_ + normW * dotLL;
+                corrRR_ = decayN * corrRR_ + normW * dotRR;
 
-                outL *= outGainSm_;
-                outR *= outGainSm_;
-
-                if (limMode > 0) {
-                    const float lg = limiter_.processStereo(outL, outR, limCeiling);
-                    if (lg < limMinLinear) limMinLinear = lg;
+                if (limMode > 0 && (outPeak > limCeiling * 0.88f || limiter_.gain < 0.99999f)) {
+                    for (int i = 0; i < n; ++i) {
+                        const float lg = limiter_.processStereo(ioCh0[i], ioCh1[i], limCeiling);
+                        if (lg < limMinLinear) limMinLinear = lg;
+                    }
                 }
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    if (!mixSettled) {
+                        mixSm_ += smoothAlpha_ * (mixTarget - mixSm_);
+                        outGainSm_ += smoothAlpha_ * (outGainTarget - outGainSm_);
+                        if (std::abs(mixTarget - mixSm_) > 1e-5f) {
+                            cachedDryG_ = std::cos(0.5f * kPi * mixSm_);
+                            cachedWetG_ = std::sin(0.5f * kPi * mixSm_);
+                            lastMixCos_ = mixSm_;
+                        }
+                    }
 
-                if (numChannels == 1) {
-                    io.getChannelPointer(0)[done + i] = 0.5f * (outL + outR);
-                } else {
-                    io.getChannelPointer(0)[done + i] = outL;
-                    io.getChannelPointer(1)[done + i] = outR;
+                    const float dL = dryL_[i] * dryDistGain;
+                    const float dR = dryR_[i] * dryDistGain;
+                    const float wL = wetBufL_[i];
+                    const float wR = wetBufR_[i];
+
+                    corrLR_ = 0.9992f * corrLR_ + 0.0008f * (wL * wR);
+                    corrLL_ = 0.9992f * corrLL_ + 0.0008f * (wL * wL);
+                    corrRR_ = 0.9992f * corrRR_ + 0.0008f * (wR * wR);
+
+                    float outL = deltaOn ? wL : (cachedDryG_ * dL + cachedWetG_ * wL);
+                    float outR = deltaOn ? wR : (cachedDryG_ * dR + cachedWetG_ * wR);
+
+                    if (autoGainOn && !deltaOn) {
+                        autoGain_.processStereo(dL, dR, outL, outR);
+                    }
+
+                    outL *= outGainSm_;
+                    outR *= outGainSm_;
+
+                    if (limMode > 0) {
+                        const float lg = limiter_.processStereo(outL, outR, limCeiling);
+                        if (lg < limMinLinear) limMinLinear = lg;
+                    }
+
+                    if (!ioCh1) {
+                        ioCh0[i] = 0.5f * (outL + outR);
+                    } else {
+                        ioCh0[i] = outL;
+                        ioCh1[i] = outR;
+                    }
                 }
             }
 
             done += static_cast<size_t>(n);
         }
 
-        // Update lock-free ISO 3382 telemetry snapshot
+        // Track sustained silence (input + wet tail < -120 dBFS for >= 0.35s) -> enter 0% sleep
+        if (inBlockPeak <= 1e-6f && wetBlockPeak <= 1e-6f && freezeTarget < 0.5f && outgoingSpace_ < 0) {
+            silentSamples_ += static_cast<int>(totalSamples);
+            if (silentSamples_ >= static_cast<int>(0.35 * sampleRate_)) {
+                sleeping_ = true;
+            }
+        } else {
+            silentSamples_ = 0;
+        }
+
+        // Update lock-free ISO 3382 telemetry snapshot (cached decay/clarity math)
         const float denom = std::sqrt((std::max)(1e-12f, corrLL_ * corrRR_));
         const float rawCorr = denom > 1e-6f ? std::clamp(corrLR_ / denom, -1.0f, 1.0f) : 1.0f;
         const float iacc = std::clamp(std::fabs(rawCorr), 0.0f, 1.0f);
@@ -638,17 +820,22 @@ public:
         const float totalGrDb = (std::max)(maxGrThisCall, limGrDb);
 
         const float avgMidRatio = 0.5f * (ep.dampLmid + ep.dampHmid);
-        const float rt60Est = std::clamp(ep.decay * avgMidRatio, 0.12f, 28.0f);
-        const float edtEst = std::clamp(rt60Est * (0.78f + 0.18f * (1.0f - erTarget)), 0.08f, 25.0f);
-        // Clarity index C80 (dB): shorter decay + strong ER increases C80; long cathedral decreases C80
-        const float c80Est = std::clamp(8.5f - 6.2f * std::log10((std::max)(0.15f, rt60Est)) + 3.2f * (erTarget - 0.5f), -12.0f, 18.0f);
-        // Definition D50 (%)
-        const float d50Est = std::clamp(100.0f / (1.0f + std::exp(-0.42f * c80Est)), 5.0f, 98.0f);
+        if (std::fabs(ep.decay - lastTelemetryDecay_) > 1e-3f ||
+            std::fabs(avgMidRatio - lastTelemetryMidR_) > 1e-3f ||
+            std::fabs(erTarget - lastTelemetryEr_) > 1e-3f) {
+            lastTelemetryDecay_ = ep.decay;
+            lastTelemetryMidR_ = avgMidRatio;
+            lastTelemetryEr_ = erTarget;
+            cachedRt60_ = std::clamp(ep.decay * avgMidRatio, 0.12f, 28.0f);
+            cachedEdt_ = std::clamp(cachedRt60_ * (0.78f + 0.18f * (1.0f - erTarget)), 0.08f, 25.0f);
+            cachedC80_ = std::clamp(8.5f - 6.2f * std::log10((std::max)(0.15f, cachedRt60_)) + 3.2f * (erTarget - 0.5f), -12.0f, 18.0f);
+            cachedD50_ = std::clamp(100.0f / (1.0f + std::exp(-0.42f * cachedC80_)), 5.0f, 98.0f);
+        }
 
-        telemetry_.rt60.store(rt60Est, std::memory_order_relaxed);
-        telemetry_.edt.store(edtEst, std::memory_order_relaxed);
-        telemetry_.c80.store(c80Est, std::memory_order_relaxed);
-        telemetry_.d50.store(d50Est, std::memory_order_relaxed);
+        telemetry_.rt60.store(cachedRt60_, std::memory_order_relaxed);
+        telemetry_.edt.store(cachedEdt_, std::memory_order_relaxed);
+        telemetry_.c80.store(cachedC80_, std::memory_order_relaxed);
+        telemetry_.d50.store(cachedD50_, std::memory_order_relaxed);
         telemetry_.iacc.store(iacc, std::memory_order_relaxed);
         telemetry_.stereoCorr.store(rawCorr, std::memory_order_relaxed);
         telemetry_.grDb.store(totalGrDb, std::memory_order_relaxed);
@@ -766,6 +953,11 @@ private:
     float dcPrevOut_[2]{0.0f, 0.0f};
 
     float corrLR_ = 0.0f, corrLL_ = 1e-6f, corrRR_ = 1e-6f;
+    int silentSamples_ = 0;
+    bool sleeping_ = false;
+    float lastTelemetryDecay_ = -1.0f, lastTelemetryMidR_ = -1.0f, lastTelemetryEr_ = -1.0f;
+    float cachedRt60_ = 2.2f, cachedEdt_ = 1.9f, cachedC80_ = 2.4f, cachedD50_ = 58.0f;
+    float lastMixCos_ = -1.0f;
 };
 
 } // namespace vibreit

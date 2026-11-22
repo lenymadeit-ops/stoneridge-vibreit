@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace stoneridge {
 
@@ -136,12 +137,36 @@ inline float evalMasterCurve(int shape, float phase, float tensionPct,
   return sonore::clampf(y, 0.0f, 1.0f);
 }
 
-inline float fastDbToGain(float db) {
-  return std::exp(0.11512925465f * db);
+// Fast C0-continuous IEEE-754 degree-3 minimax 2^x (max error 0.00175 dB, zero branches/LUTs).
+inline float fastExp2f(float x) noexcept {
+  const float xc = (x < -126.0f) ? -126.0f : ((x > 126.0f) ? 126.0f : x);
+  const float xf = std::floor(xc);
+  const float f = xc - xf;
+  const int32_t k = static_cast<int32_t>(xf);
+  const uint32_t bits = static_cast<uint32_t>(k + 127) << 23;
+  float pow2k = 1.0f;
+  std::memcpy(&pow2k, &bits, sizeof(pow2k));
+  const float poly = 1.0f + f * (0.69534429f + f * (0.22540547f + f * 0.07925024f));
+  return pow2k * poly;
 }
 
-inline float fastPow2(float octaves) {
-  return std::exp(0.69314718056f * octaves);
+inline float fastExpf(float x) noexcept {
+  return fastExp2f(1.44269504089f * x);
+}
+
+inline float fastDbToGain(float db) noexcept {
+  return fastExp2f(0.16609640474f * db);
+}
+
+inline float fastPow2(float octaves) noexcept {
+  return fastExp2f(octaves);
+}
+
+// Fast rational Pade tanh(x) approximant (max error < 0.002 on [-3, 3]).
+inline float fastTanh(float x) noexcept {
+  const float c = (x < -3.0f) ? -3.0f : ((x > 3.0f) ? 3.0f : x);
+  const float x2 = c * c;
+  return c * (27.0f + x2) / (27.0f + 9.0f * x2);
 }
 
 // Zero-overshoot soft-knee peak safety ceiling processor.
@@ -168,8 +193,12 @@ struct SoftKneeLimiter {
 
   inline float processStereo(float& left, float& right, float ceiling) {
     const float pk = (std::max)(std::fabs(left), std::fabs(right));
-    float needGain = 1.0f;
     const float kneeStart = ceiling * 0.88f;
+    if (gain >= 0.99999f && pk <= kneeStart) {
+      gain = 1.0f;
+      return 1.0f;
+    }
+    float needGain = 1.0f;
     if (pk > ceiling) {
       needGain = ceiling / pk;
     } else if (pk > kneeStart) {

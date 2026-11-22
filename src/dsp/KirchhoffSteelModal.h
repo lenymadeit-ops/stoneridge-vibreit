@@ -78,41 +78,77 @@ public:
 
 #if defined(VIBREIT_HAS_AVX2)
         const __m256 gateVec = _mm256_set1_ps(freezeGate);
-        for (int s = 0; s < numSamples; ++s) {
-            const __m256 xL = _mm256_mul_ps(_mm256_set1_ps(inL[s]), gateVec);
-            const __m256 xR = _mm256_mul_ps(_mm256_set1_ps(inR[s]), gateVec);
+        const __m256 zero = _mm256_setzero_ps();
+        for (int k = 0; k < kNumModes; k += 8) {
+            __m256 r = _mm256_load_ps(&re_[k]);
+            __m256 m = _mm256_load_ps(&im_[k]);
+            const __m256 rc = _mm256_load_ps(&rcos_[k]);
+            const __m256 rs = _mm256_load_ps(&rsin_[k]);
+            const __m256 gL = _mm256_mul_ps(_mm256_load_ps(&inGainL_[k]), gateVec);
+            const __m256 gR = _mm256_mul_ps(_mm256_load_ps(&inGainR_[k]), gateVec);
+            const __m256 oL = _mm256_load_ps(&outGainL_[k]);
+            const __m256 oR = _mm256_load_ps(&outGainR_[k]);
 
-            __m256 accL = _mm256_setzero_ps();
-            __m256 accR = _mm256_setzero_ps();
+            int s = 0;
+            for (; s + 4 <= numSamples; s += 4) {
+                __m256 pL[4], pR[4];
+                for (int j = 0; j < 4; ++j) {
+                    const __m256 xL = _mm256_set1_ps(inL[s + j]);
+                    const __m256 xR = _mm256_set1_ps(inR[s + j]);
+                    const __m256 drv = _mm256_fmadd_ps(gL, xL, _mm256_mul_ps(gR, xR));
+                    const __m256 nextRe = _mm256_add_ps(_mm256_fmsub_ps(rc, r, _mm256_mul_ps(rs, m)), drv);
+                    const __m256 nextIm = _mm256_fmadd_ps(rs, r, _mm256_mul_ps(rc, m));
+                    r = nextRe;
+                    m = nextIm;
+                    pL[j] = _mm256_mul_ps(oL, nextRe);
+                    pR[j] = _mm256_mul_ps(oR, nextRe);
+                }
 
-            for (int k = 0; k < kNumModes; k += 8) {
-                const __m256 r = _mm256_load_ps(&re_[k]);
-                const __m256 m = _mm256_load_ps(&im_[k]);
-                const __m256 rc = _mm256_load_ps(&rcos_[k]);
-                const __m256 rs = _mm256_load_ps(&rsin_[k]);
-                const __m256 gL = _mm256_load_ps(&inGainL_[k]);
-                const __m256 gR = _mm256_load_ps(&inGainR_[k]);
-                const __m256 oL = _mm256_load_ps(&outGainL_[k]);
-                const __m256 oR = _mm256_load_ps(&outGainR_[k]);
+                // Parallel 4x horizontal reduction across 4 samples at once
+                auto hreduce4 = [](__m256 v0, __m256 v1, __m256 v2, __m256 v3) -> __m128 {
+                    const __m256 h01 = _mm256_hadd_ps(v0, v1); // [0a+0b, 0c+0d, 1a+1b, 1c+1d | 0e+0f, ...]
+                    const __m256 h23 = _mm256_hadd_ps(v2, v3); // [2a+2b, 2c+2d, 3a+3b, 3c+3d | ...]
+                    const __m256 h = _mm256_hadd_ps(h01, h23); // [s0_lo, s1_lo, s2_lo, s3_lo | s0_hi, ...]
+                    return _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+                };
 
+                const __m128 sumL4 = hreduce4(pL[0], pL[1], pL[2], pL[3]);
+                const __m128 sumR4 = hreduce4(pR[0], pR[1], pR[2], pR[3]);
+                if (k == 0) {
+                    _mm_storeu_ps(outL + s, sumL4);
+                    _mm_storeu_ps(outR + s, sumR4);
+                } else {
+                    _mm_storeu_ps(outL + s, _mm_add_ps(_mm_loadu_ps(outL + s), sumL4));
+                    _mm_storeu_ps(outR + s, _mm_add_ps(_mm_loadu_ps(outR + s), sumR4));
+                }
+            }
+            for (; s < numSamples; ++s) {
+                const __m256 xL = _mm256_set1_ps(inL[s]);
+                const __m256 xR = _mm256_set1_ps(inR[s]);
                 const __m256 drv = _mm256_fmadd_ps(gL, xL, _mm256_mul_ps(gR, xR));
-                // Coupled rotation:
-                // nextRe = rcos * r - rsin * m + drv
-                // nextIm = rsin * r + rcos * m
-                const __m256 nextRe = _mm256_add_ps(
-                    _mm256_fmsub_ps(rc, r, _mm256_mul_ps(rs, m)), drv);
-                const __m256 nextIm = _mm256_fmadd_ps(
-                    rs, r, _mm256_mul_ps(rc, m));
-
-                _mm256_store_ps(&re_[k], nextRe);
-                _mm256_store_ps(&im_[k], nextIm);
-
-                accL = _mm256_fmadd_ps(oL, nextRe, accL);
-                accR = _mm256_fmadd_ps(oR, nextRe, accR);
+                const __m256 nextRe = _mm256_add_ps(_mm256_fmsub_ps(rc, r, _mm256_mul_ps(rs, m)), drv);
+                const __m256 nextIm = _mm256_fmadd_ps(rs, r, _mm256_mul_ps(rc, m));
+                r = nextRe;
+                m = nextIm;
+                const float sL = horizontalSum(_mm256_mul_ps(oL, nextRe));
+                const float sR = horizontalSum(_mm256_mul_ps(oR, nextRe));
+                if (k == 0) {
+                    outL[s] = sL;
+                    outR[s] = sR;
+                } else {
+                    outL[s] += sL;
+                    outR[s] += sR;
+                }
             }
 
-            outL[s] = horizontalSum(accL);
-            outR[s] = horizontalSum(accR);
+            // Flush denormals once at block end per vector of 8 modes
+            const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+            const __m256 tiny = _mm256_set1_ps(1e-24f);
+            r = _mm256_and_ps(r, _mm256_cmp_ps(_mm256_and_ps(r, absMask), tiny, _CMP_GT_OQ));
+            m = _mm256_and_ps(m, _mm256_cmp_ps(_mm256_and_ps(m, absMask), tiny, _CMP_GT_OQ));
+            (void)zero;
+            _mm256_store_ps(&re_[k], r);
+            _mm256_store_ps(&im_[k], m);
         }
 #else
         for (int s = 0; s < numSamples; ++s) {
