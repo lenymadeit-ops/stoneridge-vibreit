@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en" data-theme="snow" data-eco="false">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Stoneridge Vibreit - Acoustic Reverberation Workstation</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Pure CSS Compositor-Only Cloud Sea Backdrop -->
+    <div class="cloud-mist-layer cloud-back" aria-hidden="true"></div>
+    <div class="cloud-mist-layer cloud-mid" aria-hidden="true"></div>
+    <div class="cloud-mist-layer cloud-fore" aria-hidden="true"></div>
+
+    <!-- Corner Hardware Chassis Screws -->
+    <span class="chassis-screw tl" aria-hidden="true"></span>
+    <span class="chassis-screw tr" aria-hidden="true"></span>
+    <span class="chassis-screw bl" aria-hidden="true"></span>
+    <span class="chassis-screw br" aria-hidden="true"></span>
+
+    <!-- Floating Feedback Toast -->
+    <div id="uiToast" class="ui-toast" aria-live="polite"></div>
+
+    <!-- TOP COMMAND HEADER -->
+    <header class="cmd-header">
+      <div class="brand-cluster">
+        <div class="brand-mark">
+          <span class="brand-stoneridge">STONERIDGE</span>
+          <span class="brand-dom">VIBREIT</span>
+        </div>
+        <div class="brand-sub">PHYSICAL ACOUSTIC WORKSTATION | v2.0</div>
+      </div>
+
+      <div class="preset-cluster">
+        <button id="presetPrevBtn" class="hw-btn icon-btn" type="button" title="Previous Preset">&#9664;</button>
+        <button id="presetOpenBtn" class="preset-bar" type="button" title="Open 165-Preset Acoustic Browser (Click active preset again to deselect)">
+          <span id="presetCatPill" class="preset-cat-pill">ORCH</span>
+          <span id="presetNameLabel" class="preset-name">Golden Ratio Symphony</span>
+          <span id="presetCountLabel" class="preset-meta-chip">1/165</span>
+          <span class="preset-caret">&#9662;</span>
+        </button>
+        <button id="presetClearBtn" class="hw-btn icon-btn" type="button" title="Deselect Preset &amp; Revert to Default Init">&times;</button>
+        <button id="presetNextBtn" class="hw-btn icon-btn" type="button" title="Next Preset">&#9654;</button>
+      </div>
+
+      <div id="wasmDemoBar" class="wasm-demo-group" style="display:none;">
+        <button id="demoPlayBtn" class="hw-btn demo-play-btn" type="button">&#9654; DEMO</button>
+        <select id="demoSrcSelect" class="hw-btn demo-src-sel" title="Demo Input Source">
+          <option value="vocal">Vocal</option>
+          <option value="drum">Drums</option>
+          <option value="piano">Piano</option>
+          <option value="synth">Synth</option>
+          <option value="guitar">Guitar</option>
+        </select>
+        <input id="demoBpmInput" class="demo-bpm-input" type="number" min="50" max="220" value="118" title="Demo BPM" />
+      </div>
+
+      <div class="action-cluster">
+        <div class="ab-group" title="A/B Compare + Continuous Morph">
+          <button id="abBtnA" class="hw-btn active" type="button">A</button>
+          <button id="abBtnB" class="hw-btn" type="button">B</button>
+          <button id="abCopyBtn" class="hw-btn" type="button" title="Copy A to B">&#8644;</button>
+          <input id="abMorphSlider" class="ab-morph-slider" type="range" min="0" max="100" step="1" value="0" title="Continuous A/B Morph" />
+        </div>
+
+        <div class="undo-group">
+          <button id="undoBtn" class="hw-btn icon-btn" type="button" title="Undo (Ctrl+Z)">&#8630;</button>
+          <button id="redoBtn" class="hw-btn icon-btn" type="button" title="Redo (Ctrl+Y)">&#8631;</button>
+        </div>
+
+        <button id="lockBtn" class="hw-btn" type="button" title="Configure Section Parameter Locks">LOCK</button>
+        <button id="deltaBtn" class="hw-btn" type="button" title="Delta Monitor (Audit Pure Wet Contribution)">DELTA</button>
+        <button id="autoGainBtn" class="hw-btn" type="button" title="Dual-RMS Auto-Gain Match">AUTO</button>
+        <button id="liveFftBtn" class="hw-btn active" type="button" title="Toggle Live FFT Overlay">FFT</button>
+        <button id="themeBtn" class="hw-btn icon-btn" type="button" title="Toggle Snow Porcelain / Obsidian Night">&#9680;</button>
+        <button id="ecoBtn" class="hw-btn eco-toggle-btn" type="button" title="Eco Mode (Pause Mist, Shimmer &amp; Heavy Visuals)"><span class="eco-dot"></span><span id="ecoBtnLabel">ECO</span></button>
+      </div>
+    </header>
+
+    <!-- 5-SPACE PHYSICAL ARCHETYPE RIBBON -->
+    <section id="spaceRibbon" class="space-ribbon" aria-label="Physical Space Archetypes"></section>
+
+    <!-- MAIN 3-COLUMN WORKSTATION STAGE -->
+    <main class="main-stage">
+      <!-- LEFT COLUMN: INTERACTIVE OLED ACOUSTIC BLUEPRINT & SHAPER -->
+      <section class="stage-oled-col">
+        <div class="oled-bezel">
+          <div class="oled-topbar">
+            <div class="oled-mode-tabs">
+              <button class="oled-tab-btn active" data-view="t60" type="button">T60 &amp; FFT</button>
+              <button class="oled-tab-btn" data-view="stage" type="button">STAGE &amp; ER</button>
+              <button class="oled-tab-btn" data-view="groove" type="button">TAIL SHAPER</button>
+            </div>
+            <div class="oled-status-pills">
+              <span id="ecoBadge" class="oled-eco-badge" style="display:none;">ECO SAVER ON</span>
+              <span id="pitchPill" class="oled-pitch-pill" title="YIN Sympathetic Resonator Pitch">KEY: AUTO</span>
+            </div>
+          </div>
+
+          <div class="oled-canvas-wrap">
+            <canvas id="blueprintCanvas" class="oled-canvas"></canvas>
+          </div>
+
+          <!-- Responsive Bottom Shaper Buttons (Never wrap unevenly on resize) -->
+          <div id="shaperBottomBar" class="shaper-bottom-bar" aria-label="Tail Envelope Shaper Modes"></div>
+
+          <!-- ISO 3382 Acoustic Telemetry Strip -->
+          <div class="oled-telemetry-strip">
+            <div class="telem-item"><span class="t-lbl">RT60</span><span id="tRt60" class="t-val">2.20 s</span></div>
+            <div class="telem-item"><span class="t-lbl">EDT</span><span id="tEdt" class="t-val">1.86 s</span></div>
+            <div class="telem-item"><span class="t-lbl">C80</span><span id="tC80" class="t-val">+2.4 dB</span></div>
+            <div class="telem-item"><span class="t-lbl">D50</span><span id="tD50" class="t-val">62%</span></div>
+            <div class="telem-item"><span class="t-lbl">IACC</span><span id="tIacc" class="t-val">0.28</span></div>
+            <div class="telem-item"><span class="t-lbl">GR</span><span id="tGr" class="t-val">0.0 dB</span></div>
+          </div>
+        </div>
+
+        <div class="oled-subpanel">
+          <div class="subpanel-header">
+            <span class="subpanel-title">TIME, CLARITY &amp; APERTURE QUICKSTRIP</span>
+          </div>
+          <div id="quickStripKnobs" class="insp-knobs-row"></div>
+        </div>
+      </section>
+
+      <!-- CENTER COLUMN: WORKSPACE TABS + DEEP CONTROL DECK -->
+      <section class="stage-inspector">
+        <div class="insp-tab-bar">
+          <button class="insp-tab-btn active" data-tab="space" type="button">1. SPACE &amp; ATMOSPHERE</button>
+          <button class="insp-tab-btn" data-tab="tone" type="button">2. TONE &amp; CORTICAL</button>
+          <button class="insp-tab-btn" data-tab="spatial" type="button">3. SPATIAL &amp; HARMONIC</button>
+          <button class="insp-tab-btn" data-tab="perform" type="button">4. PERFORM &amp; XY</button>
+        </div>
+        <div id="inspectorDeck" class="insp-controls-deck"></div>
+      </section>
+
+      <!-- RIGHT COLUMN: MASTER / OUTPUT / METER STRIP -->
+      <aside class="stage-master">
+        <div class="master-header">MASTER &amp; SAFETY</div>
+        <div class="master-meter-wrap">
+          <canvas id="masterMeterCanvas" class="master-meter-canvas"></canvas>
+        </div>
+        <div id="masterKnobs" class="master-knobs-col"></div>
+        <div id="masterPills" class="master-pills-col"></div>
+      </aside>
+    </main>
+
+    <!-- PRESET BROWSER MODAL -->
+    <div id="browserModal" class="modal-backdrop" style="display:none;">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h2 class="modal-title">VIBREIT ACOUSTIC PRESET LIBRARY (165) - CLICK ACTIVE PRESET TO DESELECT</h2>
+          <button id="browserCloseBtn" class="hw-btn" type="button">DONE</button>
+        </div>
+
+        <div id="browserLibraryView" class="modal-body">
+          <div class="browser-toolbar">
+            <input id="browserSearch" class="browser-search" type="search" placeholder="Search 165 acoustic presets by name, space or category..." />
+            <div id="spaceFilterRow" class="filter-pills"></div>
+            <div id="catFilterRow" class="filter-pills"></div>
+          </div>
+          <div id="presetGrid" class="preset-grid"></div>
+        </div>
+
+        <div class="modal-footer">
+          <span class="legal-notice">Clean-room physical modeling by Stoneridge Audio. Zero external impulses or trademarks. Presets represent acoustic styles and are unendorsed by third-party studios or artists.</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- LOCK SECTION MODAL -->
+    <div id="lockModal" class="modal-backdrop" style="display:none;">
+      <div class="modal-panel small-card">
+        <div class="modal-header">
+          <h2 class="modal-title">PARAMETER LOCK MASK</h2>
+          <button id="lockCloseBtn" class="hw-btn" type="button">&times;</button>
+        </div>
+        <div class="lock-list">
+          <label class="lock-row"><input type="checkbox" data-lockbit="0" /> Output, Mix, Auto-Gain &amp; Safety Limiter</label>
+          <label class="lock-row"><input type="checkbox" data-lockbit="1" /> Cortical Unmasking, Duck &amp; Send Conditioning</label>
+          <label class="lock-row"><input type="checkbox" data-lockbit="2" /> Stage Pan, Atmosphere, Binaural ASW/LEV &amp; Sub Anchor</label>
+          <label class="lock-row"><input type="checkbox" data-lockbit="3" /> Tempo Sync &amp; Tail Groove Shaping</label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="catalog.js"></script>
+  <script src="widgets.js"></script>
+  <script src="wasm_host.js"></script>
+  <script src="visualizer.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

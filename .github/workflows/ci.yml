@@ -1,0 +1,180 @@
+name: Stoneridge Vibreit CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux Native & Validators
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVIBREIT_FETCH_SONORE_SDK=ON
+          cmake --build build --config Release -j 2
+
+      - name: Run CTest (verify, dsp, realtime, vst_host)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Linux Artifacts
+        if: always() && success()
+        run: |
+          mkdir -p dist-linux
+          cp -r build/Vibreit.clap build/VibreitLV2.lv2 build/VibreitApp build/VibreitVstHost dist-linux/
+          if [ -d build/vst3/VibreitVST3.vst3 ]; then cp -r build/vst3/VibreitVST3.vst3 dist-linux/; fi
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: stoneridge-vibreit-linux
+          path: dist-linux/
+
+      - name: Validate CLAP with clap-validator
+        run: |
+          mkdir -p .ci-tools
+          curl -fSL -o .ci-tools/clap-validator.zip \
+            https://github.com/free-audio/clap-validator/releases/download/0.4.1/clap-validator-0.4.1-127-g152b982-ubuntu-22.04.zip
+          unzip -q -o .ci-tools/clap-validator.zip -d .ci-tools
+          for f in .ci-tools/*.tar.gz; do [ -f "$f" ] && tar -xzf "$f" -C .ci-tools; done
+          clapv=$(find .ci-tools -type f -name clap-validator | head -1)
+          chmod +x "$clapv"
+          "$clapv" validate build/Vibreit.clap
+
+      - name: Validate VST3 with pluginval (strictness 10)
+        run: |
+          mkdir -p .ci-tools
+          curl -fSL -o .ci-tools/pluginval.zip \
+            https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Linux.zip
+          unzip -q -o .ci-tools/pluginval.zip -d .ci-tools
+          pval=$(find .ci-tools -type f -name pluginval | head -1)
+          chmod +x "$pval"
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb
+          xvfb-run -a "$pval" --strictness-level 10 --skip-gui-tests --validate-in-process --validate build/vst3/VibreitVST3.vst3
+
+      - name: ASan + UBSan Verification
+        run: |
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVIBREIT_FETCH_SONORE_SDK=ON -DVIBREIT_SANITIZE=ON
+          cmake --build build-san -j 2
+          ctest --test-dir build-san --output-on-failure
+
+  macos:
+    name: macOS (AU, VST3, CLAP, Standalone)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVIBREIT_FETCH_SONORE_SDK=ON
+          cmake --build build --config Release -j 2
+
+      - name: Run CTest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Install & Validate AU with auval
+        run: |
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          find build -name "*.component" -print
+          find build -name "*.component" -exec cp -R {} "$HOME/Library/Audio/Plug-Ins/Components/" \;
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          for i in $(seq 1 10); do
+            auval -a 2>/dev/null | grep -q "Vbrt" && break
+            sleep 2
+          done
+          auval -a 2>/dev/null | grep "Vbrt"
+          auval -v aumf Vbrt Ston
+
+      - name: Package macOS Artifacts
+        run: |
+          mkdir -p dist-macos
+          find build -maxdepth 4 \( -name "Vibreit.clap" -o -name "VibreitVST3.vst3" -o -name "VibreitAU.component" -o -name "VibreitApp.app" -o -name "VibreitVstHost" \) -exec cp -R {} dist-macos/ \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stoneridge-vibreit-macos
+          path: dist-macos/
+
+  windows:
+    name: Windows (VST3, CLAP, Standalone, VibreitVstHost.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (Release)
+        run: |
+          cmake -S . -B build -DVIBREIT_FETCH_SONORE_SDK=ON
+          cmake --build build --config Release --parallel 2
+
+      - name: Run CTest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows Artifacts (.exe, .vst3, .clap)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Get-ChildItem -Path build -Recurse -Include VibreitApp.exe,VibreitVstHost.exe,Vibreit.clap | ForEach-Object {
+            Copy-Item $_.FullName -Destination dist-windows/ -Force
+          }
+          Get-ChildItem -Path build -Recurse -Directory -Filter VibreitVST3.vst3 | ForEach-Object {
+            Copy-Item $_.FullName -Destination dist-windows/ -Recurse -Force
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stoneridge-vibreit-windows
+          path: dist-windows/
+
+  wasm:
+    name: WebAssembly (Emscripten)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '3.1.74'
+
+      - name: Build vibreit.wasm
+        run: |
+          emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release -DVIBREIT_FETCH_SONORE_SDK=ON -DVIBREIT_BUILD_WASM=ON
+          cmake --build build-wasm -j 2
+
+      - name: Smoke Test vibreit.wasm in Node.js
+        run: |
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync("build-wasm/vibreit.wasm");
+            WebAssembly.compile(bytes).then(async (mod) => {
+              const imports = {};
+              for (const imp of WebAssembly.Module.imports(mod)) {
+                imports[imp.module] ??= {};
+                imports[imp.module][imp.name] = imp.kind === "function" ? () => 0 : 0;
+              }
+              const inst = await WebAssembly.instantiate(mod, imports);
+              const ex = inst.exports;
+              ex._initialize?.();
+              ex.sonore_init(48000);
+              const n = ex.sonore_num_params();
+              const f32 = new Float32Array(ex.memory.buffer);
+              const inIdx = ex.sonore_in_ptr() >> 2;
+              for (let i = 0; i < 128; i++) f32[inIdx + i] = Math.sin(i * 0.1) * 0.5;
+              ex.sonore_process(128);
+              const outIdx = ex.sonore_out_ptr() >> 2;
+              let finite = true;
+              for (let i = 0; i < 128; i++) if (!Number.isFinite(f32[outIdx + i])) finite = false;
+              console.log({ params: n, rt60: ex.sonore_rt60?.(), iacc: ex.sonore_iacc?.(), finite });
+              if (!finite || n !== 64) process.exit(1);
+            });
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stoneridge-vibreit-wasm
+          path: build-wasm/vibreit.wasm
