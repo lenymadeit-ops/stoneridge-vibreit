@@ -8,10 +8,12 @@
 
 All Stoneridge plugins follow a unified naming convention (`stoneridge-<product>`), repository topic (`stoneridge-audio`), and cross-linked suite architecture:
 
-| Plugin | Repository | Category | Formats |
+| Plugin | Website & Live Demo | Category | Formats |
 | :--- | :--- | :--- | :--- |
-| **Stoneridge DOM** | `lenymadeit-ops/stoneridge-dom` | Rhythmic / Spectral Shaper | VST3, CLAP, AU, LV2, Standalone, WASM |
+| **[Stoneridge DOM v2.0](https://stoneridgeaudio.netlify.app/)** | [Live Browser WASM Studio](https://stoneridgeaudio.netlify.app/try) &bull; [Free 29-Language Windows Demo](https://stoneridgeaudio.netlify.app/downloads) &bull; [750 Presets](https://stoneridgeaudio.netlify.app/presets) | 12-Engine Multi-Band Rhythmic / Spectral Shaper | VST3, CLAP, Standalone, WASM |
 | **Stoneridge Vibreit** | `lenymadeit-ops/stoneridge-vibreit` | 5-Archetype Acoustic Reverb Workstation | VST3, CLAP, AU, LV2, Standalone, WASM |
+
+**Free Browser Mixing Tools by Stoneridge Audio**: [BPM Delay & Pre-Delay Calculator](https://stoneridgeaudio.netlify.app/tools/bpm-delay-reverb-calculator) | [808 Key-to-Frequency Sine Generator](https://stoneridgeaudio.netlify.app/tools/808-key-frequency-chart) | [Streaming LUFS Headroom Calculator](https://stoneridgeaudio.netlify.app/tools/dbfs-lufs-headroom-calculator) | [3-Band Crossover Planner](https://stoneridgeaudio.netlify.app/tools/crossover-frequency-planner) | [Official Manual & Support](https://stoneridgeaudio.netlify.app/manual)
 
 > **Tip for GitHub Organization / Grouping**: All repositories under `lenymadeit-ops` tagged with topic `stoneridge-audio` (or hosted inside a dedicated `stoneridge-audio` GitHub organization + pinned Star List / Profile README) appear as one cohesive Stoneridge Audio Suite.
 
